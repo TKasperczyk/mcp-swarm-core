@@ -1,10 +1,16 @@
 """Backend interface and runtime hooks for MCP swarm servers."""
 
+import contextlib
+import contextvars
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from . import diagnostics, platform, worktree
+
+_ACTIVE_PROBE_REQUEST_ID: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "mcp_swarm_active_probe_request_id", default=None
+)
 
 
 class RuntimeHooks:
@@ -77,6 +83,98 @@ class RuntimeHooks:
         self._last_cleanup_local = 0.0
         self._get_last_cleanup_fn = get_last_cleanup_fn
         self._set_last_cleanup_fn = set_last_cleanup_fn
+        self._sync_procs: Any = None
+        self._cancellations: Any = None
+
+    def bind_server_tracking(self, sync_procs: Any, cancellations: Any) -> None:
+        """Attach server-owned cancellation and sync-process registries for probes."""
+        self._sync_procs = sync_procs
+        self._cancellations = cancellations
+
+    @contextlib.contextmanager
+    def probe_request(self, request_id: Any) -> Iterator[None]:
+        """Scope short-lived probe subprocesses to ``request_id`` on this thread."""
+        token = _ACTIVE_PROBE_REQUEST_ID.set(request_id)
+        try:
+            yield
+        finally:
+            _ACTIVE_PROBE_REQUEST_ID.reset(token)
+
+    def is_probe_cancelled(self) -> bool:
+        rid = _ACTIVE_PROBE_REQUEST_ID.get()
+        if rid is None or self._cancellations is None:
+            return False
+        return bool(self._cancellations.is_cancelled(rid))
+
+    def _probe_tracking_callbacks(
+        self,
+    ) -> Tuple[
+        Optional[Callable[[Any], None]],
+        Optional[Callable[[Any], None]],
+        Optional[Callable[[], bool]],
+    ]:
+        sync_procs = self._sync_procs
+        cancellations = self._cancellations
+        rid = _ACTIVE_PROBE_REQUEST_ID.get()
+        reg_key_box: List[Any] = []
+
+        def _register(proc: Any) -> None:
+            if sync_procs is None:
+                return
+            key = rid if rid is not None else ("probe", id(proc))
+            reg_key_box.append(key)
+            sync_procs.register(key, proc)
+
+        def _unregister(proc: Any) -> None:
+            if sync_procs is None or not reg_key_box:
+                return
+            sync_procs.unregister(reg_key_box[0], proc=proc)
+
+        def _is_cancelled() -> bool:
+            if rid is None or cancellations is None:
+                return False
+            return bool(cancellations.is_cancelled(rid))
+
+        return (
+            _register if sync_procs is not None else None,
+            _unregister if sync_procs is not None else None,
+            _is_cancelled if (rid is not None and cancellations is not None) else None,
+        )
+
+    def run_cli_capture(
+        self, argv: List[str], *, timeout: float = 15.0
+    ) -> Tuple[int, str, str]:
+        reg, unreg, is_cancelled = self._probe_tracking_callbacks()
+        return platform.run_cli_capture(
+            argv,
+            timeout=timeout,
+            popen_kw_fn=self.popen_kw,
+            stop_proc_fn=self.stop_proc,
+            is_windows=self.is_windows(),
+            register_proc=reg,
+            unregister_proc=unreg,
+            is_cancelled_fn=is_cancelled,
+        )
+
+    def run_jsonl_exchange(
+        self,
+        argv: List[str],
+        exchange_fn: Callable[[Any, Any], Any],
+        *,
+        timeout: float = 15.0,
+    ) -> Tuple[Any, str]:
+        reg, unreg, is_cancelled = self._probe_tracking_callbacks()
+        return platform.run_jsonl_exchange(
+            argv,
+            exchange_fn,
+            timeout=timeout,
+            popen_kw_fn=self.popen_kw,
+            stop_proc_fn=self.stop_proc,
+            is_windows=self.is_windows(),
+            register_proc=reg,
+            unregister_proc=unreg,
+            is_cancelled_fn=is_cancelled,
+        )
 
     def task_dir(self) -> Path:
         return self._task_dir() if callable(self._task_dir) else self._task_dir
@@ -259,6 +357,10 @@ class SwarmBackend:
     def cancel_tool_name(self) -> str:
         return f"{self.tool_prefix}_cancel"
 
+    @property
+    def models_tool_name(self) -> str:
+        return f"{self.tool_prefix}_models"
+
     def hints(self) -> Dict[str, str]:
         return diagnostics.make_inferred_hints(
             product_name=self.product_name,
@@ -270,6 +372,17 @@ class SwarmBackend:
         self, args: Dict[str, Any], *, is_reply: bool = False
     ) -> Optional[str]:
         return None
+
+    def validate_models_params(self, args: Dict[str, Any]) -> Optional[str]:
+        return None
+
+    def list_models(
+        self, params: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def format_models_text(self, result: Dict[str, Any]) -> str:
+        return diagnostics.format_models_text(result, product_name=self.product_name)
 
     def build_command(self, params: Dict[str, Any]) -> Tuple[List[str], Optional[str]]:
         raise NotImplementedError

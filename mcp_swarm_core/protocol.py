@@ -126,6 +126,7 @@ class McpSwarmServer:
         self.sync_procs = sync_procs or SyncProcRegistry()
         self.cancellations = cancellations or CancellationTracker()
         self._send_lock = threading.Lock()
+        self.hooks.bind_server_tracking(self.sync_procs, self.cancellations)
         self.tasks = TaskManager(
             backend,
             hooks,
@@ -249,6 +250,24 @@ class McpSwarmServer:
 
         if uri == f"{scheme}:///config":
             return json.dumps(b.get_config_resource(), indent=2)
+
+        if uri == f"{scheme}:///models" and any(
+            r.get("uri") == uri for r in b.resources
+        ):
+            raw = b.list_models({})
+            if isinstance(raw, dict) and raw.get("error"):
+                raise RuntimeError(str(raw["error"]))
+            models = (
+                raw.get("models")
+                if isinstance(raw, dict) and isinstance(raw.get("models"), list)
+                else []
+            )
+            payload = (
+                diagnostics.clean_none({**raw, "models": models})
+                if isinstance(raw, dict)
+                else {"models": models}
+            )
+            return json.dumps(payload, indent=2)
 
         if uri == f"{scheme}:///tasks":
             task_dir = self.hooks.task_dir()
@@ -609,7 +628,21 @@ class McpSwarmServer:
             if not isinstance(uri, str) or not uri:
                 self.send_error(rid, -32602, "uri must be a non-empty string")
                 return
-            content = self.read_resource(uri)
+            if rid is not None and self.cancellations.is_cancelled(rid):
+                self.cancellations.consume_if_cancelled(rid)
+                return
+            try:
+                with self.hooks.probe_request(rid):
+                    content = self.read_resource(uri)
+            except Exception as exc:
+                if rid is not None and self.cancellations.consume_if_cancelled(rid):
+                    return
+                self.send_error(
+                    rid, -32603, f"Failed to read resource {uri}: {exc}"
+                )
+                return
+            if rid is not None and self.cancellations.consume_if_cancelled(rid):
+                return
             if content is not None:
                 self.send_result(
                     rid,
@@ -1524,11 +1557,77 @@ class McpSwarmServer:
             )
             return
 
+        # 7. List available models
+        if tool == b.models_tool_name and any(
+            t.get("name") == b.models_tool_name for t in b.tools
+        ):
+            err_msg = b.validate_models_params(args)
+            if err_msg:
+                self.send_error(rid, -32602, err_msg)
+                return
+            if rid is not None and self.cancellations.is_cancelled(rid):
+                self.cancellations.consume_if_cancelled(rid)
+                return
+            try:
+                with self.hooks.probe_request(rid):
+                    raw = b.list_models(args)
+            except Exception as exc:
+                if rid is not None and self.cancellations.consume_if_cancelled(rid):
+                    return
+                err_text = f"Failed to list {b.product_name} models: {exc}"
+                self.send_result(
+                    rid,
+                    {
+                        "content": [{"type": "text", "text": err_text}],
+                        "structuredContent": {"models": [], "error": str(exc)},
+                        "isError": True,
+                    },
+                    stateless=is_stateless,
+                )
+                return
+            if rid is not None and self.cancellations.consume_if_cancelled(rid):
+                return
+
+            models = (
+                raw.get("models")
+                if isinstance(raw, dict) and isinstance(raw.get("models"), list)
+                else []
+            )
+            structured = (
+                diagnostics.clean_none({**raw, "models": models})
+                if isinstance(raw, dict)
+                else {"models": models}
+            )
+            text = b.format_models_text(structured)
+            self.send_result(
+                rid,
+                {
+                    "content": [{"type": "text", "text": text}],
+                    "structuredContent": structured,
+                    "isError": bool(structured.get("error")),
+                },
+                stateless=is_stateless,
+            )
+            return
+
         self.send_error(rid, -32601, f"Unknown tool: {tool}")
 
     # ------------------------------------------------------------------
     # Stdio JSON-RPC main loop
     # ------------------------------------------------------------------
+    def _should_dispatch_threaded(self, request: Dict[str, Any]) -> bool:
+        method = request.get("method")
+        if not isinstance(method, str):
+            return False
+        if method in BLOCKING_METHODS:
+            return True
+        if method == "resources/read":
+            params = request.get("params")
+            uri = params.get("uri") if isinstance(params, dict) else None
+            if uri == f"{self.backend.uri_scheme}:///models":
+                return True
+        return False
+
     def handle_threaded(self, request: Dict[str, Any]) -> None:
         rid = request.get("id")
         is_notification = ("id" not in request) or (rid is None)
@@ -1594,7 +1693,7 @@ class McpSwarmServer:
                         "Request: method=%s id=%s", method, request.get("id")
                     )
 
-                    if isinstance(method, str) and method in BLOCKING_METHODS:
+                    if self._should_dispatch_threaded(request):
                         t = threading.Thread(
                             target=self.handle_threaded,
                             args=(request,),

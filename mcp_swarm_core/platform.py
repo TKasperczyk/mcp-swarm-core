@@ -12,9 +12,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 IS_WINDOWS: bool = sys.platform == "win32"
 
@@ -622,3 +623,247 @@ def prompt_stdin(
         if cleanup_on_exit:
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
+
+
+_MAX_PROBE_STDERR_CHARS = 16384
+
+
+def run_cli_capture(
+    argv: List[str],
+    *,
+    timeout: float = 15.0,
+    popen_kw_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    stop_proc_fn: Optional[Callable[..., None]] = None,
+    is_windows: Optional[bool] = None,
+    register_proc: Optional[Callable[[subprocess.Popen], None]] = None,
+    unregister_proc: Optional[Callable[[subprocess.Popen], None]] = None,
+    is_cancelled_fn: Optional[Callable[[], bool]] = None,
+) -> Tuple[int, str, str]:
+    """Run a short-lived CLI command and capture ``(returncode, stdout, stderr)``.
+
+    Uses a dedicated process group, registers the child for cancellation and
+    server shutdown when hooks are supplied, and tears down the full process
+    tree on timeout, cancellation, or surviving descendants.
+    """
+    if is_cancelled_fn is not None and is_cancelled_fn():
+        raise RuntimeError("Request cancelled")
+
+    win = IS_WINDOWS if is_windows is None else bool(is_windows)
+    pkw = (
+        popen_kw_fn(new_group=True)
+        if popen_kw_fn is not None
+        else popen_kw(new_group=True, is_windows=win)
+    )
+    stop_fn = stop_proc_fn or (
+        lambda p, own_group=None: stop_proc(p, own_group=own_group, is_windows=win)
+    )
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **TEXT_KW,
+        **pkw,
+    )
+    if register_proc is not None:
+        register_proc(proc)
+    try:
+        if is_cancelled_fn is not None and is_cancelled_fn():
+            stop_fn(proc, own_group=True)
+            raise RuntimeError("Request cancelled")
+        stdout, stderr = proc.communicate(timeout=timeout)
+        if (not win) and posix_group_alive(proc.pid):
+            stop_fn(proc, own_group=True)
+        if is_cancelled_fn is not None and is_cancelled_fn():
+            raise RuntimeError("Request cancelled")
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        stop_fn(proc, own_group=True)
+        with contextlib.suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        with contextlib.suppress(Exception):
+            if proc.stderr is not None:
+                proc.stderr.close()
+        if is_cancelled_fn is not None and is_cancelled_fn():
+            raise RuntimeError("Request cancelled") from exc
+        raise TimeoutError(f"Command timed out after {timeout:g}s") from exc
+    except BaseException:
+        if proc.poll() is None or ((not win) and posix_group_alive(proc.pid)):
+            stop_fn(proc, own_group=True)
+        with contextlib.suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        with contextlib.suppress(Exception):
+            if proc.stderr is not None:
+                proc.stderr.close()
+        raise
+    finally:
+        if unregister_proc is not None:
+            unregister_proc(proc)
+
+
+def run_jsonl_exchange(
+    argv: List[str],
+    exchange_fn: Callable[[Any, Any], Any],
+    *,
+    timeout: float = 15.0,
+    popen_kw_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    stop_proc_fn: Optional[Callable[..., None]] = None,
+    is_windows: Optional[bool] = None,
+    register_proc: Optional[Callable[[subprocess.Popen], None]] = None,
+    unregister_proc: Optional[Callable[[subprocess.Popen], None]] = None,
+    is_cancelled_fn: Optional[Callable[[], bool]] = None,
+) -> Tuple[Any, str]:
+    """Run an interactive JSONL subprocess exchange with bounded timeout cleanup.
+
+    Keeps stdin open while ``exchange_fn(stdin, stdout)`` runs, drains stderr in
+    a bounded daemon thread that owns closing ``proc.stderr``, registers the
+    child for cancellation/shutdown, keeps the timeout deadline active through
+    cleanup, and sweeps any surviving descendants in the process tree.
+    """
+    if is_cancelled_fn is not None and is_cancelled_fn():
+        raise RuntimeError("Request cancelled")
+
+    win = IS_WINDOWS if is_windows is None else bool(is_windows)
+    pkw = (
+        popen_kw_fn(new_group=True)
+        if popen_kw_fn is not None
+        else popen_kw(new_group=True, is_windows=win)
+    )
+    stop_fn = stop_proc_fn or (
+        lambda p, own_group=None: stop_proc(p, own_group=own_group, is_windows=win)
+    )
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **TEXT_KW,
+        **pkw,
+    )
+    if register_proc is not None:
+        register_proc(proc)
+
+    stderr_chunks: List[str] = []
+    stderr_len = 0
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_len
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+                stderr_len += len(chunk)
+                while stderr_len > _MAX_PROBE_STDERR_CHARS and len(stderr_chunks) > 1:
+                    removed = stderr_chunks.pop(0)
+                    stderr_len -= len(removed)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                stream.close()
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    kill_lock = threading.Lock()
+    exchange_done = threading.Event()
+    cleanup_done = threading.Event()
+    timed_out = threading.Event()
+    stopped = False
+
+    def _stop_once() -> None:
+        nonlocal stopped
+        with kill_lock:
+            if stopped:
+                return
+            stopped = True
+            stop_fn(proc, own_group=True)
+
+    def _on_timeout() -> None:
+        nonlocal stopped
+        with kill_lock:
+            if cleanup_done.is_set() or stopped:
+                return
+            if not exchange_done.is_set():
+                timed_out.set()
+            stopped = True
+            stop_fn(proc, own_group=True)
+
+    timer = threading.Timer(timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    result: Any = None
+    exc_from_exchange: Optional[BaseException] = None
+    try:
+        if is_cancelled_fn is not None and is_cancelled_fn():
+            _stop_once()
+            raise RuntimeError("Request cancelled")
+        result = exchange_fn(proc.stdin, proc.stdout)
+        with kill_lock:
+            if not timed_out.is_set():
+                exchange_done.set()
+    except BaseException as exc:
+        exc_from_exchange = exc
+    finally:
+        with contextlib.suppress(Exception):
+            if proc.stdin is not None:
+                proc.stdin.close()
+
+        with kill_lock:
+            already_stopped = stopped
+
+        if not already_stopped and proc.poll() is None:
+            wait_budget = max(0.05, min(1.0, deadline - time.monotonic()))
+            try:
+                proc.wait(timeout=wait_budget)
+            except subprocess.TimeoutExpired:
+                _stop_once()
+
+        # Sweep descendants that outlived the leader (e.g. holding stderr open).
+        if not win:
+            if posix_group_alive(proc.pid):
+                _stop_once()
+        else:
+            # On Windows, a descendant that inherited the stderr pipe keeps
+            # stderr_thread alive after the leader exits; wait briefly, then
+            # tear down the tree if the pipe is still held open.
+            stderr_thread.join(timeout=min(0.15, max(0.02, deadline - time.monotonic())))
+            if stderr_thread.is_alive():
+                _stop_once()
+
+        stderr_thread.join(timeout=min(0.5, max(0.05, deadline - time.monotonic())))
+
+        with kill_lock:
+            cleanup_done.set()
+        timer.cancel()
+
+        with contextlib.suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        if unregister_proc is not None:
+            unregister_proc(proc)
+
+    stderr_text = "".join(stderr_chunks)[-_MAX_PROBE_STDERR_CHARS:].strip()
+    if is_cancelled_fn is not None and is_cancelled_fn():
+        if exc_from_exchange is not None:
+            raise RuntimeError("Request cancelled") from exc_from_exchange
+        raise RuntimeError("Request cancelled")
+    if timed_out.is_set():
+        detail = f": {stderr_text[-300:]}" if stderr_text else ""
+        if exc_from_exchange is not None:
+            raise TimeoutError(
+                f"Command timed out after {timeout:g}s{detail}"
+            ) from exc_from_exchange
+        raise TimeoutError(f"Command timed out after {timeout:g}s{detail}")
+    if exc_from_exchange is not None:
+        raise exc_from_exchange
+    return result, stderr_text

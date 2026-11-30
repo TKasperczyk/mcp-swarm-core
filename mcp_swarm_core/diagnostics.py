@@ -3,7 +3,7 @@
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Accepts both legacy 8-char hex task IDs (*_async) and 32-char high-entropy
 # hex task IDs (MCP Tasks extension io.modelcontextprotocol/tasks).
@@ -548,3 +548,109 @@ def make_cancel_output_schema(
         "properties": props,
         "required": ["task_id", "status"],
     }
+
+
+def make_models_output_schema(
+    extra_model_properties: Optional[Dict[str, Any]] = None,
+    extra_properties: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    model_props: Dict[str, Any] = {
+        "id": {"type": "string"},
+        "display_name": {"type": "string"},
+        "description": {"type": "string"},
+        "resolved_model": {"type": "string"},
+        "default_effort": {"type": "string"},
+        "supported_efforts": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "is_default": {"type": "boolean"},
+        "hidden": {"type": "boolean"},
+    }
+    if extra_model_properties:
+        model_props.update(extra_model_properties)
+    props: Dict[str, Any] = {
+        "models": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": model_props,
+                "required": ["id"],
+            },
+        },
+        "default_model": {"type": "string"},
+        "source": {"type": "string"},
+        "warning": {"type": "string"},
+        "error": {"type": "string"},
+    }
+    if extra_properties:
+        props.update(extra_properties)
+    return {
+        "type": "object",
+        "properties": props,
+        "required": ["models"],
+    }
+
+
+def format_models_text(
+    result: Dict[str, Any],
+    *,
+    product_name: str = "CLI",
+) -> str:
+    """Format a ``list_models`` payload as concise, scannable plain text."""
+    models = result.get("models")
+    if not isinstance(models, list):
+        models = []
+
+    if result.get("error") and not models:
+        return f"Failed to list {product_name} models: {result['error']}"
+
+    meta_parts: List[str] = [f"{len(models)} available"]
+    if result.get("source"):
+        meta_parts.append(f"source: {result['source']}")
+    if result.get("default_model"):
+        meta_parts.append(f"server default: {result['default_model']}")
+
+    lines: List[str] = [f"{product_name} models ({', '.join(meta_parts)}):"]
+    if result.get("warning"):
+        lines.append(f"Warning: {result['warning']}")
+    if result.get("error"):
+        lines.append(f"Error: {result['error']}")
+
+    if not models:
+        lines.append(f"No {product_name} models reported.")
+        return "\n".join(lines)
+
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        mid = item.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        line = f"- {mid}"
+        resolved = item.get("resolved_model")
+        if isinstance(resolved, str) and resolved and resolved != mid:
+            line += f" -> {resolved}"
+        disp = item.get("display_name")
+        if isinstance(disp, str) and disp and disp != mid:
+            line += f" ({disp})"
+        tags: List[str] = []
+        efforts = item.get("supported_efforts")
+        if isinstance(efforts, list) and efforts:
+            effort_str = ", ".join(str(e) for e in efforts)
+            default_effort = item.get("default_effort")
+            if isinstance(default_effort, str) and default_effort:
+                tags.append(f"efforts: {effort_str}; default: {default_effort}")
+            else:
+                tags.append(f"efforts: {effort_str}")
+        elif isinstance(item.get("default_effort"), str) and item["default_effort"]:
+            tags.append(f"default effort: {item['default_effort']}")
+        if item.get("is_default"):
+            tags.append("cli default")
+        if item.get("hidden"):
+            tags.append("hidden")
+        if tags:
+            line += f" [{'; '.join(tags)}]"
+        lines.append(line)
+
+    return "\n".join(lines)

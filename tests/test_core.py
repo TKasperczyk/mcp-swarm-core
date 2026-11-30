@@ -806,6 +806,314 @@ def test_cleanup_defers_worktree_with_active_or_recent_reply():
         assert refreshed["last_updated_at"] > old_ts
 
 
+def test_models_tool_resource_and_probe_helpers():
+    # 1. Opt-in guard: DummyBackend without dummy_models returns -32601 / -32602
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        sent = []
+        hooks = core.RuntimeHooks(
+            task_dir=lambda: tmp / "tasks",
+            worktree_base_dir=lambda: tmp / "wts",
+            send_fn=lambda msg: sent.append(msg),
+        )
+        base_server = core.McpSwarmServer(DummyBackend(sys.executable), hooks)
+        base_server.handle({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "dummy_models", "arguments": {}},
+        })
+        assert sent[-1]["error"]["code"] == -32601
+        base_server.handle({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": {"uri": "dummy-swarm:///models"},
+        })
+        assert sent[-1]["error"]["code"] == -32602
+
+    # 2. Backend opting into dummy_models + dummy-swarm:///models
+    class ModelsBackend(DummyBackend):
+        def __init__(self) -> None:
+            super().__init__(sys.executable)
+            self.fail_next = False
+            self.tools = list(self.tools) + [{
+                "name": "dummy_models",
+                "description": "List models",
+                "inputSchema": {"type": "object", "properties": {"include_hidden": {"type": "boolean"}}},
+                "outputSchema": core.make_models_output_schema(),
+            }]
+            self.resources = list(self.resources) + [{
+                "uri": "dummy-swarm:///models",
+                "name": "Available Models",
+                "description": "Available models",
+                "mimeType": "application/json",
+            }]
+
+        def validate_models_params(self, args):
+            if "include_hidden" in args and not isinstance(args["include_hidden"], bool):
+                return "include_hidden must be a boolean"
+            return None
+
+        def list_models(self, params=None):
+            if self.fail_next:
+                raise RuntimeError("cli unavailable")
+            include_hidden = bool((params or {}).get("include_hidden"))
+            models = [
+                {
+                    "id": "demo-pro",
+                    "display_name": "Demo Pro",
+                    "default_effort": "medium",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "is_default": True,
+                }
+            ]
+            if include_hidden:
+                models.append({"id": "demo-internal", "hidden": True})
+            return {
+                "models": models,
+                "default_model": "demo-pro",
+                "source": "cli",
+            }
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        sent = []
+        backend = ModelsBackend()
+        hooks = core.RuntimeHooks(
+            task_dir=lambda: tmp / "tasks",
+            worktree_base_dir=lambda: tmp / "wts",
+            send_fn=lambda msg: sent.append(msg),
+        )
+        server = core.McpSwarmServer(backend, hooks)
+
+        # Validation error -> -32602
+        server.handle({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "dummy_models", "arguments": {"include_hidden": "yes"}},
+        })
+        assert sent[-1]["error"]["code"] == -32602
+
+        # Tool call success
+        server.handle({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "dummy_models", "arguments": {"include_hidden": True}},
+        })
+        res = sent[-1]["result"]
+        assert res["isError"] is False
+        assert len(res["structuredContent"]["models"]) == 2
+        assert "demo-pro" in res["content"][0]["text"]
+        assert "demo-internal" in res["content"][0]["text"]
+        assert "[hidden]" in res["content"][0]["text"]
+
+        # Resource read success
+        server.handle({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "resources/read",
+            "params": {"uri": "dummy-swarm:///models"},
+        })
+        payload = json.loads(sent[-1]["result"]["contents"][0]["text"])
+        assert len(payload["models"]) == 1
+        assert payload["default_model"] == "demo-pro"
+
+        # Runtime failure -> isError True on tool call, JSON-RPC -32603 on resource read
+        backend.fail_next = True
+        server.handle({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {"name": "dummy_models", "arguments": {}},
+        })
+        err_res = sent[-1]["result"]
+        assert err_res["isError"] is True
+        assert err_res["structuredContent"]["models"] == []
+        assert "cli unavailable" in err_res["structuredContent"]["error"]
+
+        server.handle({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "resources/read",
+            "params": {"uri": "dummy-swarm:///models"},
+        })
+        assert "error" in sent[-1]
+        assert sent[-1]["error"]["code"] == -32603
+        assert "cli unavailable" in sent[-1]["error"]["message"]
+
+    # 3. run_cli_capture success and timeout
+    rc, out, err = core.run_cli_capture(
+        [sys.executable, "-c", "import sys; print('ok'); sys.stderr.write('note\\n')"],
+        timeout=5.0,
+    )
+    assert rc == 0 and out.strip() == "ok" and err.strip() == "note"
+
+    try:
+        core.run_cli_capture([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.3)
+        raise AssertionError("expected TimeoutError")
+    except TimeoutError:
+        pass
+
+    # 4. run_jsonl_exchange interactive roundtrip and timeout
+    def _exchange(stdin, stdout):
+        stdin.write(json.dumps({"ping": 1}) + "\n")
+        stdin.flush()
+        line = stdout.readline()
+        return json.loads(line)
+
+    reply, stderr_txt = core.run_jsonl_exchange(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            "import json, sys; d=json.loads(sys.stdin.readline()); sys.stderr.write('diag\\n'); print(json.dumps({'pong': d['ping']}), flush=True)",
+        ],
+        _exchange,
+        timeout=5.0,
+    )
+    assert reply == {"pong": 1}
+    assert "diag" in stderr_txt
+
+    try:
+        core.run_jsonl_exchange(
+            [sys.executable, "-u", "-c", "import time; time.sleep(10)"],
+            lambda _i, o: o.readline(),
+            timeout=0.3,
+        )
+        raise AssertionError("expected TimeoutError")
+    except TimeoutError:
+        pass
+
+    # 5. Descendant holding stderr open after leader exits must not hang cleanup
+    if not core.IS_WINDOWS:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "grandchild.pid"
+            leader_code = (
+                "import json, subprocess, sys; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)']); "
+                f"open({str(pid_file)!r}, 'w').write(str(gc.pid)); "
+                "d = json.loads(sys.stdin.readline()); "
+                "print(json.dumps({'pong': d['ping']}), flush=True)"
+            )
+            t0 = time.monotonic()
+            gc_reply, _ = core.run_jsonl_exchange(
+                [sys.executable, "-u", "-c", leader_code],
+                _exchange,
+                timeout=0.8,
+            )
+            elapsed = time.monotonic() - t0
+            assert gc_reply == {"pong": 1}
+            assert elapsed < 1.8, f"cleanup hung waiting on descendant stderr: {elapsed:.2f}s"
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            time.sleep(0.1)
+            assert not core.is_alive(gc_pid), f"grandchild pid {gc_pid} survived cleanup"
+
+    # 6. Non-blocking ///models resource read + cancellation kills running probe child
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        pid_file = tmp / "probe.pid"
+
+        class SlowProbeBackend(ModelsBackend):
+            def __init__(self, hooks_ref: core.RuntimeHooks) -> None:
+                super().__init__()
+                self._hooks_ref = hooks_ref
+
+            def list_models(self, params=None):
+                sleep_s = float((params or {}).get("sleep", 0.35))
+                code = (
+                    "import os, sys, time; "
+                    f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+                    f"time.sleep({sleep_s}); "
+                    "print('ok')"
+                )
+                self._hooks_ref.run_cli_capture([sys.executable, "-c", code], timeout=10.0)
+                return {"models": [{"id": "slow-1"}], "source": "cli"}
+
+        sent_lock = threading.Lock()
+        sent_frames = []
+        frame_event = threading.Event()
+
+        def _capture_send(msg):
+            with sent_lock:
+                sent_frames.append(msg)
+            frame_event.set()
+
+        hooks = core.RuntimeHooks(
+            task_dir=lambda: tmp / "tasks",
+            worktree_base_dir=lambda: tmp / "wts",
+            send_fn=_capture_send,
+        )
+        slow_backend = SlowProbeBackend(hooks)
+        slow_server = core.McpSwarmServer(slow_backend, hooks)
+
+        # Verify dispatcher marks ///models resource read as threaded
+        assert slow_server._should_dispatch_threaded(
+            {"method": "resources/read", "params": {"uri": "dummy-swarm:///models"}}
+        ) is True
+        assert slow_server._should_dispatch_threaded(
+            {"method": "resources/read", "params": {"uri": "dummy-swarm:///config"}}
+        ) is False
+
+        # Cancel a sleeping tools/call probe via notifications/cancelled
+        worker = threading.Thread(
+            target=slow_server.handle_threaded,
+            args=({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "tools/call",
+                "params": {"name": "dummy_models", "arguments": {"sleep": 10.0}},
+            },),
+            daemon=True,
+        )
+        worker.start()
+        deadline = time.monotonic() + 3.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pid_file.exists(), "probe child never wrote its PID"
+        probe_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        slow_server.handle({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 901},
+        })
+        worker.join(timeout=3.0)
+        assert not worker.is_alive(), "cancelled probe worker did not exit"
+        assert not core.is_alive(probe_pid), f"cancelled probe pid {probe_pid} survived"
+        assert not any(f.get("id") == 901 for f in sent_frames), "cancelled probe sent a response"
+
+        # Verify terminate_all on shutdown kills an active probe too
+        pid_file.unlink(missing_ok=True)
+        worker2 = threading.Thread(
+            target=slow_server.handle_threaded,
+            args=({
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "resources/read",
+                "params": {"uri": "dummy-swarm:///models"},
+            },),
+            daemon=True,
+        )
+        # Override list_models sleep via a long default for shutdown check
+        orig_list = slow_backend.list_models
+        slow_backend.list_models = lambda params=None: orig_list({"sleep": 10.0})
+        worker2.start()
+        deadline = time.monotonic() + 3.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pid_file.exists(), "resource probe child never wrote its PID"
+        probe_pid2 = int(pid_file.read_text(encoding="utf-8").strip())
+        slow_server.sync_procs.terminate_all(
+            is_windows=hooks.is_windows(), win_kill_tree_fn=hooks.win_kill_tree
+        )
+        worker2.join(timeout=3.0)
+        assert not worker2.is_alive(), "shutdown probe worker did not exit"
+        assert not core.is_alive(probe_pid2), f"shutdown probe pid {probe_pid2} survived"
+
+
 def _run_all() -> int:
     tests = [
         fn for name, fn in sorted(globals().items())

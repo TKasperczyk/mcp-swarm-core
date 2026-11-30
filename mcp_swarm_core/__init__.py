@@ -1,6 +1,6 @@
 """mcp-swarm-core -- Shared stdlib-only infrastructure for parallel MCP CLI swarms."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .backend import RuntimeHooks, SwarmBackend, parse_env_int
 from .diagnostics import (
@@ -14,11 +14,13 @@ from .diagnostics import (
     failure_structured,
     format_failure_info,
     format_mcp_task_status_message,
+    format_models_text,
     format_task_activity_brief,
     iso_utc,
     make_async_output_schema,
     make_cancel_output_schema,
     make_inferred_hints,
+    make_models_output_schema,
     make_reply_output_schema,
     make_status_output_schema,
     make_sync_output_schema,
@@ -43,6 +45,8 @@ from .platform import (
     prepare_log_parent,
     prepare_runtime_dir,
     prompt_stdin,
+    run_cli_capture,
+    run_jsonl_exchange,
     safe_which,
     stop_proc,
     win_is_running,
@@ -118,6 +122,7 @@ __all__ = [
     "failure_structured",
     "format_failure_info",
     "format_mcp_task_status_message",
+    "format_models_text",
     "format_task_activity_brief",
     "get_pid_start_time",
     "install_sigchld_handler",
@@ -127,6 +132,7 @@ __all__ = [
     "make_async_output_schema",
     "make_cancel_output_schema",
     "make_inferred_hints",
+    "make_models_output_schema",
     "make_reply_output_schema",
     "make_status_output_schema",
     "make_sync_output_schema",
@@ -139,6 +145,8 @@ __all__ = [
     "prepare_runtime_dir",
     "prompt_stdin",
     "remove_worktree",
+    "run_cli_capture",
+    "run_jsonl_exchange",
     "safe_read",
     "safe_which",
     "sigchld_handler",

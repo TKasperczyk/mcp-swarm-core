@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-swarm-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared stdlib-only MCP 2026-07-28, Tasks extension, process-tree, worktree, and JSONL swarm infrastructure"
 readme = "README.md"
 license = {text = "MIT"}

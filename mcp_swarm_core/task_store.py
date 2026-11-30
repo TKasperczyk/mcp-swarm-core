@@ -132,11 +132,14 @@ class SyncProcRegistry:
         with self.lock:
             self.procs[request_id] = proc
 
-    def unregister(self, request_id: Any) -> None:
+    def unregister(
+        self, request_id: Any, proc: Optional[subprocess.Popen] = None
+    ) -> None:
         if request_id is None:
             return
         with self.lock:
-            self.procs.pop(request_id, None)
+            if proc is None or self.procs.get(request_id) is proc:
+                self.procs.pop(request_id, None)
 
     def has(self, request_id: Any) -> bool:
         with self.lock:
