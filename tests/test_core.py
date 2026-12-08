@@ -1114,6 +1114,360 @@ def test_models_tool_resource_and_probe_helpers():
         assert not core.is_alive(probe_pid2), f"shutdown probe pid {probe_pid2} survived"
 
 
+def test_codex_thread_id_propagation_from_meta():
+    thread_a = "01a254fd-a32f-7c00-92e0-1d36f78a8328"
+    thread_b = "01a254fd-a32f-7c00-92e0-1d36f78a8329"
+    root_session = "01a254fd-a32f-7c00-92e0-1d36f78a8300"
+
+    # 1. Pure extraction edge cases
+    assert (
+        core.extract_codex_thread_id({
+            "threadId": thread_a,
+            "sessionId": root_session,
+            "x-codex-turn-metadata": {
+                "thread_id": thread_a,
+                "session_id": root_session,
+            },
+        })
+        == thread_a
+    )
+    assert (
+        core.caller_env_from_meta({
+            "threadId": thread_a,
+            "x-codex-turn-metadata": {"thread_id": thread_a},
+        })
+        == {"CODEX_THREAD_ID": thread_a}
+    )
+    # Conflict between threadId and x-codex-turn-metadata.thread_id is rejected
+    # and explicitly scrubs any ambient CODEX_THREAD_ID.
+    conflict_meta = {
+        "threadId": thread_a,
+        "x-codex-turn-metadata": {"thread_id": thread_b},
+    }
+    assert core.extract_codex_thread_id(conflict_meta) is None
+    assert core.caller_env_from_meta(conflict_meta) == {"CODEX_THREAD_ID": None}
+    # Malformed threadId or non-dict turn metadata is rejected and scrubs ambient ID
+    bad_uuid_meta = {
+        "threadId": "not-a-uuid",
+        "x-codex-turn-metadata": {"thread_id": thread_a},
+    }
+    assert core.extract_codex_thread_id(bad_uuid_meta) is None
+    assert core.caller_env_from_meta(bad_uuid_meta) == {"CODEX_THREAD_ID": None}
+    bad_turn_meta = {
+        "threadId": thread_a,
+        "x-codex-turn-metadata": "bad",
+    }
+    assert core.extract_codex_thread_id(bad_turn_meta) is None
+    assert core.caller_env_from_meta(bad_turn_meta) == {"CODEX_THREAD_ID": None}
+    # Codex client with neither threadId nor turn metadata leaves env inheritance alone
+    assert core.caller_env_from_meta({}, client_name="codex-mcp-client") is None
+    # Turn metadata thread_id alone is accepted when threadId is omitted
+    assert (
+        core.extract_codex_thread_id({
+            "x-codex-turn-metadata": {"thread_id": thread_a},
+        })
+        == thread_a
+    )
+    # Non-Codex clients sending _meta.threadId without x-codex-turn-metadata are ignored
+    assert core.extract_codex_thread_id({"threadId": thread_a}) is None
+    assert (
+        core.extract_codex_thread_id({"threadId": thread_a}, client_name="claude-code")
+        is None
+    )
+    # Codex clientInfo allows threadId without x-codex-turn-metadata
+    assert (
+        core.extract_codex_thread_id(
+            {"threadId": thread_b}, client_name="codex-mcp-client"
+        )
+        == thread_b
+    )
+    assert (
+        core.extract_codex_thread_id({
+            "threadId": thread_b,
+            "io.modelcontextprotocol/clientInfo": {"name": "codex-mcp-client"},
+        })
+        == thread_b
+    )
+
+    # 2. End-to-end subprocess propagation across sync, async, reply, MCP Tasks,
+    #    and 1-arg hooks.start_async_fn shims (like codex-mcp-swarm).
+    echo_env_script = (
+        "import json, os, sys\n"
+        "val = os.environ.get('CODEX_THREAD_ID', '<unset>')\n"
+        "custom = os.environ.get('CUSTOM_FLAG', '<unset>')\n"
+        "print(json.dumps({'event': 'init', 'session_id': 'sess-env', 'model': 'm1'}), flush=True)\n"
+        "print(json.dumps({'event': 'done', 'text': f'codex={val} custom={custom}'}), flush=True)\n"
+    )
+    saved_env = os.environ.pop("CODEX_THREAD_ID", None)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            server, frames = _make_server(tmp, echo_env_script)
+            codex_meta_a = {
+                "threadId": thread_a,
+                "sessionId": root_session,
+                "x-codex-turn-metadata": {
+                    "thread_id": thread_a,
+                    "session_id": root_session,
+                },
+            }
+            codex_meta_b = {
+                "threadId": thread_b,
+                "x-codex-turn-metadata": {"thread_id": thread_b},
+            }
+
+            # Sync tool call
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy",
+                    "arguments": {"prompt": "hi"},
+                    "_meta": codex_meta_a,
+                },
+            })
+            assert f"codex={thread_a}" in frames[-1]["result"]["content"][0]["text"]
+
+            # Async tool call (direct)
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy_async",
+                    "arguments": {"prompt": "hi"},
+                    "_meta": codex_meta_a,
+                },
+            })
+            tid_direct = frames[-1]["result"]["structuredContent"]["task_id"]
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "dummy_wait", "arguments": {"task_ids": [tid_direct]}},
+            })
+            assert f"codex={thread_a}" in frames[-1]["result"]["content"][0]["text"]
+
+            # Reply tool call (sync)
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy_reply",
+                    "arguments": {"session_id": "sess-env", "prompt": "again"},
+                    "_meta": codex_meta_b,
+                },
+            })
+            assert f"codex={thread_b}" in frames[-1]["result"]["content"][0]["text"]
+
+            # MCP Tasks (sync + reply)
+            for req_id, tool_name, args in (
+                (5, "dummy", {"prompt": "task sync"}),
+                (6, "dummy_reply", {"session_id": "sess-env", "prompt": "task reply"}),
+            ):
+                server.handle({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": args,
+                        "_meta": {
+                            **codex_meta_a,
+                            "io.modelcontextprotocol/tasks": True,
+                        },
+                    },
+                })
+                mcp_tid = frames[-1]["result"]["taskId"]
+                server.handle({
+                    "jsonrpc": "2.0",
+                    "id": req_id + 100,
+                    "method": "tools/call",
+                    "params": {"name": "dummy_wait", "arguments": {"task_ids": [mcp_tid]}},
+                })
+                assert f"codex={thread_a}" in frames[-1]["result"]["content"][0]["text"]
+
+            # Non-Codex caller does not set CODEX_THREAD_ID
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "clientInfo": {"name": "claude-code", "version": "2.1"},
+                },
+            })
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy",
+                    "arguments": {"prompt": "non-codex"},
+                    "_meta": {"threadId": thread_a},
+                },
+            })
+            assert "codex=<unset>" in frames[-1]["result"]["content"][0]["text"]
+
+            # Codex initialize allows threadId without x-codex-turn-metadata
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "clientInfo": {"name": "codex-mcp-client", "version": "0.174.0"},
+                },
+            })
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy",
+                    "arguments": {"prompt": "codex-client"},
+                    "_meta": {"threadId": thread_b},
+                },
+            })
+            assert f"codex={thread_b}" in frames[-1]["result"]["content"][0]["text"]
+
+            # 1-arg start_async_fn shim + custom popen_kw env merge + no leak afterwards
+            shim_frames: List[Dict[str, Any]] = []
+            script = tmp / "fake_cli.py"
+            shim_server_box: List[core.McpSwarmServer] = []
+
+            def _custom_popen_kw(**kw: Any) -> Dict[str, Any]:
+                out = core.popen_kw(**kw)
+                merged = dict(os.environ)
+                merged["CUSTOM_FLAG"] = "yes"
+                out["env"] = merged
+                return out
+
+            shim_hooks = core.RuntimeHooks(
+                task_dir=tmp / "shim_tasks",
+                worktree_base_dir=tmp / "shim_wts",
+                branch_prefix="dummy-swarm",
+                wait_min_timeout=1,
+                poll_interval=0.1,
+                popen_kw_fn=_custom_popen_kw,
+                start_async_fn=lambda a: shim_server_box[0].tasks.start_async(a),
+                send_fn=shim_frames.append,
+            )
+            shim_server = core.McpSwarmServer(DummyBackend(script), shim_hooks)
+            shim_server_box.append(shim_server)
+
+            shim_server.handle({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy_async",
+                    "arguments": {"prompt": "shim"},
+                    "_meta": codex_meta_b,
+                },
+            })
+            shim_tid = shim_frames[-1]["result"]["structuredContent"]["task_id"]
+            shim_server.handle({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "dummy_wait", "arguments": {"task_ids": [shim_tid]}},
+            })
+            shim_text = shim_frames[-1]["result"]["content"][0]["text"]
+            assert f"codex={thread_b}" in shim_text
+            assert "custom=yes" in shim_text
+
+            # Subsequent call without Codex _meta must not see leaked CODEX_THREAD_ID
+            shim_server.handle({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy_async",
+                    "arguments": {"prompt": "shim-clean"},
+                },
+            })
+            clean_tid = shim_frames[-1]["result"]["structuredContent"]["task_id"]
+            shim_server.handle({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {"name": "dummy_wait", "arguments": {"task_ids": [clean_tid]}},
+            })
+            assert "codex=<unset>" in shim_frames[-1]["result"]["content"][0]["text"]
+
+            # Rejected Codex metadata scrubs a stale ambient CODEX_THREAD_ID instead
+            # of letting the child inherit the wrong parent thread.
+            os.environ["CODEX_THREAD_ID"] = root_session
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy",
+                    "arguments": {"prompt": "conflict"},
+                    "_meta": conflict_meta,
+                },
+            })
+            assert "codex=<unset>" in frames[-1]["result"]["content"][0]["text"]
+
+            # Stateless server/discover must not cache clientInfo across requests,
+            # and stateless 2026-07-28 calls must ignore stateful initialize state.
+            os.environ.pop("CODEX_THREAD_ID", None)
+            disc_dir = tmp / "disc"
+            disc_dir.mkdir()
+            discover_server, discover_frames = _make_server(disc_dir, echo_env_script)
+            discover_server.handle({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "server/discover",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo": {
+                            "name": "codex-mcp-client",
+                            "version": "0.174.0",
+                        },
+                    }
+                },
+            })
+            discover_server.handle({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy",
+                    "arguments": {"prompt": "after-discover"},
+                    "_meta": {"threadId": thread_a},
+                },
+            })
+            assert "codex=<unset>" in discover_frames[-1]["result"]["content"][0]["text"]
+
+            # Stateful Codex initialize must not bleed into a stateless 2026-07-28 call
+            # that omits clientInfo and x-codex-turn-metadata.
+            server.handle({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "dummy",
+                    "arguments": {"prompt": "stateless-no-codex-meta"},
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "threadId": thread_a,
+                    },
+                },
+            })
+            assert "codex=<unset>" in frames[-1]["result"]["content"][0]["text"]
+    finally:
+        if saved_env is not None:
+            os.environ["CODEX_THREAD_ID"] = saved_env
+        else:
+            os.environ.pop("CODEX_THREAD_ID", None)
+
+
 def _run_all() -> int:
     tests = [
         fn for name, fn in sorted(globals().items())

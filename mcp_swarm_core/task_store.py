@@ -1,5 +1,7 @@
 """Disk-backed task store, SIGCHLD reaping, cancellation, and sync/async runner."""
 
+import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -11,7 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import diagnostics, platform
 from .backend import RuntimeHooks, SwarmBackend
@@ -220,6 +222,49 @@ class TaskManager:
         )
         self._task_finalize_locks: Dict[str, threading.Lock] = {}
         self._task_finalize_guard = threading.Lock()
+        self._scoped_env: contextvars.ContextVar[
+            Optional[Dict[str, Optional[str]]]
+        ] = contextvars.ContextVar(
+            f"mcp_swarm_scoped_env_{id(self)}", default=None
+        )
+
+    @contextlib.contextmanager
+    def scoped_env(
+        self, extra_env: Optional[Dict[str, Optional[str]]]
+    ) -> Iterator[None]:
+        """Temporarily bind per-call child env overrides for the current context.
+
+        A ``None`` value removes that key from the spawned child's environment.
+        """
+        token = self._scoped_env.set(dict(extra_env) if extra_env else None)
+        try:
+            yield
+        finally:
+            self._scoped_env.reset(token)
+
+    def _popen_kwargs(
+        self,
+        *,
+        detach: bool = False,
+        new_group: bool = False,
+    ) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            **platform.TEXT_KW,
+            **self.hooks.popen_kw(detach=detach, new_group=new_group),
+        }
+        scoped = self._scoped_env.get()
+        if scoped:
+            base_env = kwargs.get("env")
+            source = os.environ if base_env is None else base_env
+            if any((val is not None) or (key in source) for key, val in scoped.items()):
+                merged = dict(source)
+                for key, val in scoped.items():
+                    if val is None:
+                        merged.pop(key, None)
+                    else:
+                        merged[key] = val
+                kwargs["env"] = merged
+        return kwargs
 
     def _write_meta(self, meta_file: Path, meta: Dict[str, Any]) -> None:
         if self.hooks._write_meta_atomic_fn is not None:
@@ -476,8 +521,7 @@ class TaskManager:
                     stdout=out,
                     stderr=err,
                     cwd=cwd,
-                    **platform.TEXT_KW,
-                    **self.hooks.popen_kw(detach=True),
+                    **self._popen_kwargs(detach=True),
                 )
 
             ASYNC_PIDS[proc.pid] = NOT_REAPED
@@ -1418,8 +1462,7 @@ class TaskManager:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=cwd,
-                    **platform.TEXT_KW,
-                    **self.hooks.popen_kw(new_group=True),
+                    **self._popen_kwargs(new_group=True),
                 )
                 if stdin_fh is not subprocess.DEVNULL:
                     stdin_fh.close()
@@ -1591,8 +1634,7 @@ class TaskManager:
             popen_kwargs: Dict[str, Any] = {
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,
-                **platform.TEXT_KW,
-                **self.hooks.popen_kw(new_group=True),
+                **self._popen_kwargs(new_group=True),
             }
             if cwd is not None:
                 popen_kwargs["cwd"] = cwd

@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import re
 import signal
 import sys
 import threading
@@ -35,6 +36,83 @@ TASK_POLL_INTERVAL_MS = 2000
 BLOCKING_METHODS = {"tools/call", "tasks/cancel"}
 
 _CANCELLED_MAX_ENTRIES = 1024
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_CODEX_TURN_META_KEY = "x-codex-turn-metadata"
+_CODEX_CLIENT_NAMES = frozenset({"codex-mcp-client"})
+
+
+def _is_codex_caller(
+    req_meta: Dict[str, Any], *, client_name: Optional[str] = None
+) -> bool:
+    if _CODEX_TURN_META_KEY in req_meta:
+        return True
+    meta_client_info = req_meta.get("io.modelcontextprotocol/clientInfo")
+    meta_client_name = (
+        meta_client_info.get("name")
+        if isinstance(meta_client_info, dict)
+        and isinstance(meta_client_info.get("name"), str)
+        else None
+    )
+    return (meta_client_name or client_name) in _CODEX_CLIENT_NAMES
+
+
+def extract_codex_thread_id(
+    req_meta: Dict[str, Any], *, client_name: Optional[str] = None
+) -> Optional[str]:
+    """Return the calling Codex thread UUID from MCP ``_meta``, or ``None``."""
+    if not isinstance(req_meta, dict):
+        return None
+    if not _is_codex_caller(req_meta, client_name=client_name):
+        return None
+    has_turn_meta = _CODEX_TURN_META_KEY in req_meta
+    turn_meta = req_meta.get(_CODEX_TURN_META_KEY)
+    if has_turn_meta and not isinstance(turn_meta, dict):
+        return None
+
+    raw_thread_id = req_meta.get("threadId")
+    turn_thread_id = turn_meta.get("thread_id") if isinstance(turn_meta, dict) else None
+
+    if "threadId" in req_meta and raw_thread_id is not None:
+        if not isinstance(raw_thread_id, str) or not _UUID_RE.match(raw_thread_id):
+            return None
+        if (
+            isinstance(turn_meta, dict)
+            and "thread_id" in turn_meta
+            and turn_thread_id is not None
+        ):
+            if (
+                not isinstance(turn_thread_id, str)
+                or turn_thread_id.lower() != raw_thread_id.lower()
+            ):
+                return None
+        return raw_thread_id
+
+    if isinstance(turn_thread_id, str) and _UUID_RE.match(turn_thread_id):
+        return turn_thread_id
+    return None
+
+
+def caller_env_from_meta(
+    req_meta: Dict[str, Any], *, client_name: Optional[str] = None
+) -> Optional[Dict[str, Optional[str]]]:
+    """Derive per-call child env overrides from MCP request ``_meta``.
+
+    A ``None`` value explicitly removes that variable from the child env
+    (used when Codex supplies malformed or conflicting thread metadata so a
+    stale ambient ``CODEX_THREAD_ID`` cannot be inherited).
+    """
+    if not isinstance(req_meta, dict):
+        return None
+    if not _is_codex_caller(req_meta, client_name=client_name):
+        return None
+    codex_thread_id = extract_codex_thread_id(req_meta, client_name=client_name)
+    if codex_thread_id:
+        return {"CODEX_THREAD_ID": codex_thread_id}
+    if _CODEX_TURN_META_KEY in req_meta or "threadId" in req_meta:
+        return {"CODEX_THREAD_ID": None}
+    return None
 
 
 def is_valid_request_id(rid: Any) -> bool:
@@ -126,6 +204,7 @@ class McpSwarmServer:
         self.sync_procs = sync_procs or SyncProcRegistry()
         self.cancellations = cancellations or CancellationTracker()
         self._send_lock = threading.Lock()
+        self._client_name: Optional[str] = None
         self.hooks.bind_server_tracking(self.sync_procs, self.cancellations)
         self.tasks = TaskManager(
             backend,
@@ -585,6 +664,11 @@ class McpSwarmServer:
             return
 
         if method == "initialize":
+            raw_client_info = params.get("clientInfo")
+            if isinstance(raw_client_info, dict):
+                name = raw_client_info.get("name")
+                if isinstance(name, str) and name:
+                    self._client_name = name
             requested = params.get("protocolVersion")
             negotiated = (
                 requested
@@ -789,14 +873,18 @@ class McpSwarmServer:
 
         # --- Tool calls ---
         if method == "tools/call":
-            self._handle_tool_call(
-                rid,
-                params,
-                req_meta=req_meta,
-                client_caps=client_caps,
-                proto_ver=proto_ver,
-                is_stateless=is_stateless,
+            child_env = caller_env_from_meta(
+                req_meta, client_name=None if is_stateless else self._client_name
             )
+            with self.tasks.scoped_env(child_env):
+                self._handle_tool_call(
+                    rid,
+                    params,
+                    req_meta=req_meta,
+                    client_caps=client_caps,
+                    proto_ver=proto_ver,
+                    is_stateless=is_stateless,
+                )
             return
 
         self.send_error(rid, -32601, f"Method not found: {method}")

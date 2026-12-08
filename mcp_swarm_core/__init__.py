@@ -1,6 +1,6 @@
 """mcp-swarm-core -- Shared stdlib-only infrastructure for parallel MCP CLI swarms."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .backend import RuntimeHooks, SwarmBackend, parse_env_int
 from .diagnostics import (
@@ -66,7 +66,9 @@ from .protocol import (
     TASKS_EXTENSION_ID,
     CancellationTracker,
     McpSwarmServer,
+    caller_env_from_meta,
     client_supports_tasks,
+    extract_codex_thread_id,
     is_valid_request_id,
     validate_task_ids_param,
 )
@@ -110,6 +112,7 @@ __all__ = [
     "TEXT_KW",
     "TaskManager",
     "build_failure_info",
+    "caller_env_from_meta",
     "classify_failure",
     "clean_none",
     "client_supports_tasks",
@@ -119,6 +122,7 @@ __all__ = [
     "default_worktree_dir",
     "ensure_private_dir",
     "error_message",
+    "extract_codex_thread_id",
     "failure_structured",
     "format_failure_info",
     "format_mcp_task_status_message",
